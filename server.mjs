@@ -1,8 +1,11 @@
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { classify } from "./mock-ai.mjs";
 
 const html = await readFile(new URL("./index.html", import.meta.url));
+const allowedTopics = new Set(["delivery", "pricing", "other"]);
 
 function json(response, status, body) {
   response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
@@ -10,14 +13,35 @@ function json(response, status, body) {
 }
 
 async function handleTriage(request, response) {
-  const chunks = [];
-  for await (const chunk of request) chunks.push(chunk);
-  const { text } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  const result = JSON.parse(await classify(text));
-  return json(response, 200, { status: "ready", ...result });
+  let text;
+  try {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    text = JSON.parse(Buffer.concat(chunks).toString("utf8"))?.text;
+  } catch {
+    return json(response, 400, { status: "invalid_input" });
+  }
+
+  if (typeof text !== "string" || !text.trim()) {
+    return json(response, 400, { status: "invalid_input" });
+  }
+
+  try {
+    const { topic, draft } = JSON.parse(
+      await classify(text, { signal: AbortSignal.timeout(300) }),
+    );
+    if (!allowedTopics.has(topic) || typeof draft !== "string" || !draft.trim()) {
+      throw new Error("Invalid model response");
+    }
+    return json(response, 200, { status: "ready", topic, draft });
+  } catch {
+    return json(response, 200, {
+      status: "manual_review", topic: null, draft: null,
+    });
+  }
 }
 
-createServer(async (request, response) => {
+export const server = createServer(async (request, response) => {
   if (request.method === "GET" && request.url === "/") {
     response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     response.end(html);
@@ -31,4 +55,8 @@ createServer(async (request, response) => {
   } catch {
     json(response, 500, { status: "server_error" });
   }
-}).listen(Number(process.env.PORT || 3000), "127.0.0.1");
+});
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  server.listen(Number(process.env.PORT || 3000), "127.0.0.1");
+}
